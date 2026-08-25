@@ -1,0 +1,8 @@
+monai>=1.4.0
+torch>=2.1
+nibabel>=5.0
+pyyaml>=6.0
+matplotlib>=3.7
+scikit-image>=0.21
+tqdm
+google-cloud-aiplatform>=1.50; extra == "vertex"

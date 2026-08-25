@@ -1,0 +1,49 @@
+# ---------------------------------------------------------------------------
+# PATIENT DATA - MUST NEVER BE COMMITTED
+# ---------------------------------------------------------------------------
+# The MSSEG / MSSEG-2 dataset is research-use-only, released under a data use
+# agreement after registration at the challenge portal. It may not be
+# redistributed, and this repository is public. These rules cover the raw
+# scans, every derived/resampled copy, and any rendered image made from them
+# (overlays and mosaics are still patient brain images).
+#
+# Per-case directories: 013/ 015/ 016/ ... (three digits)
+[0-9][0-9][0-9]/
+data/
+data_1mm/
+explain/
+preds/
+samples/
+*.nii
+*.nii.gz
+
+# ---------------------------------------------------------------------------
+# Model checkpoints (~70MB each)
+# ---------------------------------------------------------------------------
+# Kept out of git deliberately: too large for comfortable cloning, and the
+# deployment path does not need them here - vertex/DEPLOY.md uploads the
+# checkpoint straight to GCS, and the serving container fetches it from there
+# at startup via MODEL_CHECKPOINT_GCS_URI.
+runs/
+*.pt
+*.pth
+
+# ---------------------------------------------------------------------------
+# Environment / build / scratch
+# ---------------------------------------------------------------------------
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+*.log
+*.pid
+*.pkl
+diag_prob_cache.pkl
+
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

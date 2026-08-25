@@ -1,0 +1,24 @@
+# Vertex AI custom serving container (GPU) - online prediction endpoint.
+# Build:  gcloud builds submit --tag REGION-docker.pkg.dev/PROJECT_ID/REPO/ms-lesion-server -f vertex/Dockerfile.serve .
+#
+# The trained checkpoint is NOT baked into this image - it's fetched from GCS
+# at container startup via the MODEL_CHECKPOINT_GCS_URI env var (set when you
+# deploy the model, see deploy_endpoint.py). That way this image only needs
+# rebuilding when the *code* changes, not every time training produces a
+# better checkpoint.
+FROM us-docker.pkg.dev/vertex-ai/training/pytorch-gpu.2-4.py310:latest
+
+WORKDIR /app
+RUN pip install --no-cache-dir \
+    monai>=1.4.0 nibabel>=5.0 pyyaml matplotlib scikit-image tqdm \
+    fastapi "uvicorn[standard]" google-cloud-storage
+
+COPY src/ ./src/
+COPY configs/ ./configs/
+COPY vertex/serve.py ./vertex/serve.py
+
+# Vertex sets AIP_HTTP_PORT at deploy time; default to 8080 for local testing
+# (docker run -p 8080:8080 -e MODEL_CHECKPOINT_GCS_URI=... image).
+ENV AIP_HTTP_PORT=8080
+EXPOSE 8080
+ENTRYPOINT ["sh", "-c", "uvicorn vertex.serve:app --host 0.0.0.0 --port ${AIP_HTTP_PORT}"]

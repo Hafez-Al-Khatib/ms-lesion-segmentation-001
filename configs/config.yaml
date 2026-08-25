@@ -1,0 +1,93 @@
+# ---------------------------------------------------------------------------
+# MS Lesion Segmentation - training / inference configuration
+# Works for both Colab and Vertex AI. Override any key with CLI args:
+#   python -m src.train --config configs/config.yaml --epochs 200
+# ---------------------------------------------------------------------------
+
+data:
+  # Root containing images/ and labels/ subfolders with matching NIfTI names.
+  # MSSEG-2016 challenge format works directly after you untar it this way:
+  #   data_root/images/<case>_flair.nii.gz
+  #   data_root/labels/<case>_seg.nii.gz
+  # Points at the pre-resampled cache written by scripts/cache_resampled.py
+  # (RAS, 1mm isotropic). The in-pipeline Orientationd/Spacingd stay in place
+  # and simply become near no-ops, so this changes nothing numerically - it
+  # just removes the per-epoch full-resolution load+resample that was the
+  # peak-memory event and the dominant per-epoch cost.
+  # Use ./data to train straight from the original volumes instead.
+  data_root: ./data_1mm
+  val_split: 0.2
+  seed: 42
+
+model:
+  # "attention_unet" (default, gives attention maps) or "segresnet" (lighter/faster)
+  name: attention_unet
+  in_channels: 2          # FLAIR only; set 2-4 for multi-modal input
+  out_channels: 2         # background + lesion
+  channels: [32, 64, 128, 256]   # U-Net widths per level (like orig repo: 32 base filters)
+  strides: [2, 2, 2]
+  dropout: 0.1            # also enables MC-dropout uncertainty at inference
+
+training:
+  patch_size: [64, 64, 64]     # same as the original repo
+  # NOTE: samples_per_volume/pos_neg_ratio were previously declared here but
+  # not actually wired into data.py's crop transform (hardcoded pos=3,
+  # num_samples=4 there instead) - now fixed to read these values.
+  # Kept at 4 (not the originally-declared 8) to stay within current VRAM
+  # headroom (~8.5/10GB used) now that this value actually takes effect.
+  # Patches per volume per step. Effective patches per forward pass is
+  # batch_size * samples_per_volume, which is what drives GPU activation
+  # memory. Halved from 4 to 2 (8 -> 4 patches per step) after repeated
+  # CUDA OOM on this machine: it is a 10GB card shared with desktop apps
+  # (VS Code/Photos/WhatsApp), and Windows WDDM fragmentation made even a
+  # 128MB allocation fail while reporting 7.4GB "free".
+  samples_per_volume: 2
+  # Raised from 3: with lesions this sparse (some patients have <100 lesion
+  # voxels out of tens of millions), the model was collapsing to predicting
+  # zero foreground everywhere by epoch 19 (val_dice stuck at 0.0 for 4
+  # consecutive checkpoints, after initially wildly over-predicting at
+  # epoch 4) - pushing crop sampling more heavily toward lesion-containing
+  # regions increases the training signal density for the minority class.
+  pos_neg_ratio: 9              # lesion-centered vs random patches
+  batch_size: 2
+  # Resumed after a DataLoader worker was killed at epoch 394 (RAM pressure
+  # from concurrent CPU work - do NOT run the webapp//heavy CPU jobs while
+  # this trains). Resumes at epoch 390 and re-sizes the cosine schedule to
+  # the remaining ~90 epochs so the LR still anneals fully to 1e-6 within
+  # the time budget rather than stopping partway down the curve.
+  # 90 epochs from the epoch-390 resume point, over the pre-resampled cache.
+  # Checkpoints save every val_interval epochs and best.pt tracks the best, so
+  # the run can be stopped at the deadline without losing the best model.
+  epochs: 460
+  lr: 0.0001
+  weight_decay: 0.00001
+  val_interval: 5
+  amp: true                    # mixed precision (GPU)
+  # Parallel DataLoader workers. Previously crashed on this machine because
+  # spawning workers (Windows multiprocessing "spawn") re-imported monai,
+  # which eagerly probes a broken global cv2 install and corrupted the
+  # worker's `typing` module. Fixed via a stub cv2 shadowing it in venv/
+  # site-packages (see venv/Lib/site-packages/cv2/__init__.py). Kept at 2
+  # (not higher) since this machine only has ~7.5GB free RAM and each
+  # worker loads a full-resolution NIfTI volume before cropping.
+  # 0 = load in the main process, no worker subprocesses at all.
+  # Worker-based loading killed this run three times: each worker holds
+  # full-resolution volumes (one case here is 2x256x448x512 float32 = 448MB
+  # raw, more during resampling), and with only ~6-9GB of free RAM on this
+  # machine the workers exhaust memory and die, taking training with them
+  # ("Unable to allocate 448 MiB" -> "DataLoader worker exited unexpectedly").
+  # Single-process loading is ~1.3x slower per epoch but has completed
+  # reliably here, which matters more than speed given a hard deadline.
+  num_workers: 0
+  out_dir: ./runs
+  resume: ""                   # path to checkpoint to resume from
+
+inference:
+  sw_batch_size: 4
+  overlap: 0.5
+  threshold: 0.5
+
+interpretability:
+  gradcam_layer: "model.bottleneck"   # name-matched submodule for Grad-CAM++
+  mc_samples: 10                      # MC-dropout passes for uncertainty
+  save_overlays: true                 # PNG mosaics + NIfTI heatmaps
