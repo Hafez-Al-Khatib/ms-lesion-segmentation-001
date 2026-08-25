@@ -13,16 +13,17 @@ from PIL import Image, ImageDraw
 from scipy import ndimage
 import matplotlib
 
+from src.infer import UNC_MIN_SHOW  # noqa: F401  (re-exported for webapp.app)
+
 # Uncertainty is the voxel-wise std of the lesion probability across MC-dropout
 # passes, so it lives on an absolute [0, 0.5] scale (0.5 being the max possible
 # std of a value in [0,1]). It must NOT be percentile-normalized like an
 # ordinary image: measured distribution on a real case is ~1e-6 for 99.9% of
 # voxels with a handful of genuine values up to ~0.43, so percentile(1,99)
 # stretching maps the *numerical noise floor* to full colour saturation and
-# renders pure speckle that looks like meaningful signal. These absolute
-# bounds keep the display honest: below MIN nothing is drawn.
+# renders pure speckle that looks like meaningful signal. Absolute bounds keep
+# the display honest: nothing below UNC_MIN_SHOW is drawn at all.
 UNC_VMAX = 0.35
-UNC_MIN_SHOW = 0.02
 
 
 def _normalize(sl: np.ndarray, pct=(1, 99)) -> np.ndarray:

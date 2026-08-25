@@ -5,32 +5,45 @@ custom-container serving contract (health route + predict route, both
 configurable via the AIP_HEALTH_ROUTE / AIP_PREDICT_ROUTE env vars Vertex
 sets automatically when it starts the container).
 
-Inputs (paired FLAIR timepoints) and outputs (segmentation mask + Grad-CAM++
-/ attention / uncertainty maps) are large 3D volumes, so - unlike typical
-JSON-array Vertex predictions - requests reference GCS URIs rather than
-embedding data in the body: the server downloads inputs, runs inference +
-explainability, uploads outputs, and returns the result URIs.
+Inputs (paired FLAIR timepoints) and outputs (segmentation mask +
+uncertainty map) are large 3D volumes, so - unlike typical JSON-array Vertex
+predictions - requests reference GCS URIs rather than embedding data in the
+body: the server downloads inputs, runs inference, uploads outputs, and
+returns the result URIs plus summary statistics.
 
 Request body:
     {"instances": [
-        {"case_id": "013",
+        {"case_id": "021",
          "tp1_uri": "gs://bucket/.../tp1.nii.gz",
          "tp2_uri": "gs://bucket/.../tp2.nii.gz",
-         "output_uri_prefix": "gs://bucket/predictions/013",
+         "output_uri_prefix": "gs://bucket/predictions/021",
          "mc_dropout": true,
-         "explain": true}
+         "explain": false}
     ]}
 
-Response body:
+Response body (real values for case 021):
     {"predictions": [
-        {"case_id": "013",
-         "lesion_voxel_count": 8613,
-         "mask_uri": "gs://.../013_pred.nii.gz",
-         "uncertainty_uri": "gs://.../013_uncertainty.nii.gz",
-         "gradcam_uri": "gs://.../013_gradcam.nii.gz",
-         "attention_uris": ["gs://.../013_attention_L0.nii.gz", ...],
-         "overlay_png_uri": "gs://.../013_overlay.png"}
+        {"case_id": "021",
+         "lesion_voxel_count": 1125,
+         "lesion_volume_ml": 1.125,
+         "max_uncertainty": 0.368,
+         "uncertain_voxels": 472,
+         "model_epoch": 439,
+         "mask_uri": "gs://.../021_pred.nii.gz",
+         "uncertainty_uri": "gs://.../021_uncertainty.nii.gz",
+         "disclaimer": "Research prototype ..."}
     ]}
+
+`explain` defaults to FALSE. When set true the response additionally carries
+gradcam_uri / attention_uris / overlay_png_uri, but those maps did not hold
+up under review and are not intended for clinical presentation - see the
+note on the `explain` flag in _predict_case() and README.md.
+
+`lesion_volume_ml` is the predicted volume, NOT a validated volumetric
+measurement: on a reviewed case it matched ground truth within 6% while only
+44% of the predicted voxels were actually on lesion (false positives and
+false negatives happened to cancel). Treat it as a size cue, not a number to
+report or trend.
 
 On a per-instance error, that instance's entry is {"case_id": ..., "error": ...}
 rather than failing the whole request, so a bad case in a batch doesn't take
@@ -48,7 +61,7 @@ from google.cloud import storage
 
 from src.config import load_config
 from src.model import build_model
-from src.infer import preprocess, predict_volume, resampled_affine
+from src.infer import preprocess, predict_volume, resampled_affine, UNC_MIN_SHOW
 from src.interpret import run_explain
 
 CONFIG_PATH = os.environ.get("MODEL_CONFIG", "configs/config.yaml")
@@ -58,6 +71,10 @@ CONFIG_PATH = os.environ.get("MODEL_CONFIG", "configs/config.yaml")
 LOCAL_CHECKPOINT_PATH = os.environ.get("MODEL_CHECKPOINT", "runs/best.pt")
 CHECKPOINT_GCS_URI = os.environ.get("MODEL_CHECKPOINT_GCS_URI")
 OUTPUT_GCS_PREFIX = os.environ.get("OUTPUT_GCS_PREFIX")  # fallback default output location
+
+DISCLAIMER = ("Research prototype, not an FDA-cleared diagnostic device. "
+              "Outputs require radiologist review; lesion_volume_ml is a size "
+              "cue, not a validated volumetric measurement.")
 
 app = FastAPI()
 _state = {}
@@ -104,6 +121,7 @@ def load_model():
     _state["cfg"] = cfg
     _state["device"] = device
     _state["model"] = model
+    _state["epoch"] = ckpt.get("epoch")
     print(f"[serve] model loaded from {checkpoint_path} "
           f"(epoch {ckpt.get('epoch')}, best_dice {ckpt.get('best_dice')}) on {device}")
 
@@ -137,7 +155,16 @@ def _predict_case(inst):
     cfg, device, model = _state["cfg"], _state["device"], _state["model"]
     case_id = inst["case_id"]
     mc_dropout = inst.get("mc_dropout", True)
-    explain = inst.get("explain", True)
+    # Opt-in, and defaulted OFF deliberately. Grad-CAM++ and the attention
+    # gates are still computed on request for research use, but neither
+    # survived visual review as an explanation of *this* model (Grad-CAM is
+    # dominated by conv boundary-padding artifacts; the attention gates trace
+    # the skull rather than lesion-relevant tissue). Returning them by
+    # default invites a caller to render them beside the mask as "why the
+    # model decided this", which would be actively misleading. They also cost
+    # a full extra explanation pass on a GPU instance that bills by the
+    # second. The mask and the MC-dropout uncertainty map are what held up.
+    explain = inst.get("explain", False)
     out_prefix = inst.get("output_uri_prefix", OUTPUT_GCS_PREFIX)
     if not out_prefix:
         raise ValueError("no output_uri_prefix in the request and OUTPUT_GCS_PREFIX not set")
@@ -161,7 +188,23 @@ def _predict_case(inst):
         thr = cfg["inference"]["threshold"]
         mask = (prob > thr).numpy().astype(np.uint8)
 
-        result = {"case_id": case_id, "lesion_voxel_count": int(mask.sum())}
+        # Every voxel is exactly 1mm^3: preprocess() resamples to 1mm
+        # isotropic before inference regardless of the input scan's native
+        # spacing, so the count converts directly to millilitres.
+        lesion_voxels = int(mask.sum())
+        result = {
+            "case_id": case_id,
+            "lesion_voxel_count": lesion_voxels,
+            "lesion_volume_ml": round(lesion_voxels / 1000.0, 3),
+            "model_epoch": _state.get("epoch"),
+            "disclaimer": DISCLAIMER,
+        }
+        if unc is not None:
+            # Peak + count, never the volume mean: the mean is taken over a
+            # volume that is >99.9% confident background, so it always rounds
+            # to 0.0000 and tells the reader nothing.
+            result["max_uncertainty"] = round(float(unc.max()), 3)
+            result["uncertain_voxels"] = int((unc.numpy() >= UNC_MIN_SHOW).sum())
 
         mask_local = os.path.join(tmp, f"{case_id}_pred.nii.gz")
         nib.save(nib.Nifti1Image(mask[0], affine), mask_local)
@@ -175,8 +218,13 @@ def _predict_case(inst):
             _upload(unc_local, result["uncertainty_uri"])
 
         if explain:
+            # Hand over the prediction we already have: without prob/unc,
+            # run_explain re-runs predict_volume, which with mc_dropout on is
+            # another mc_samples+1 sliding-window passes over the full volume
+            # - roughly doubling the billed GPU time of an explained request
+            # for an identical result.
             paths = run_explain(model, cfg, device, image, x, affine, tmp, case_id,
-                                 mc_dropout=mc_dropout)
+                                 mc_dropout=mc_dropout, prob=prob, unc=unc)
             if "gradcam" in paths:
                 result["gradcam_uri"] = f"{out_prefix}/{case_id}_gradcam.nii.gz"
                 _upload(paths["gradcam"], result["gradcam_uri"])

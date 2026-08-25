@@ -4,6 +4,10 @@
 longitudinal FLAIR pairs (MSSEG-2 / MICCAI-2021 task), with a browser tool for
 review and a Vertex AI serving path.
 
+**[`docs/MODEL.md`](docs/MODEL.md)** — architecture diagram, training
+methodology, preprocessing, and the full limitations list.
+**[`vertex/DEPLOY.md`](vertex/DEPLOY.md)** — deployment runbook.
+
 ---
 
 ## ⚠️ Data is not in this repository
@@ -59,6 +63,7 @@ voxels were actually on lesion (false positives and false negatives cancelled).
 ## Layout
 
 ```
+docs/MODEL.md              model card: architecture, training, preprocessing
 configs/config.yaml        one config for local, Colab and Vertex AI
 src/data.py                NIfTI loading, lesion-focused patch sampling, augmentation
 src/model.py               Attention U-Net / SegResNet factory, weighted DiceFocal loss
@@ -102,6 +107,11 @@ Useful env vars for the web tool:
 See **`vertex/DEPLOY.md`** for the full runbook (billing → APIs → GPU quota →
 bucket → build → deploy → test → teardown). Check GPU quota early: a fresh GCP
 project often has zero, and approval can take days.
+
+The endpoint returns the mask, the uncertainty map, and lesion statistics.
+Grad-CAM++/attention maps are opt-in (`"explain": true`) and research-only —
+see below. The checkpoint is not in this repo; DEPLOY.md step 5 uploads it to
+GCS from the training machine.
 
 ## On the interpretability outputs
 

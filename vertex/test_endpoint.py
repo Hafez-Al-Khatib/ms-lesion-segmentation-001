@@ -6,8 +6,9 @@ report the result - the smoke test to run right after deploy_endpoint.py.
         --tp1 /path/to/013_tp1.nii.gz --tp2 /path/to/013_tp2.nii.gz
 
 Uploads the two local NIfTI files to GCS, calls the endpoint's /predict via
-the Vertex AI SDK (which handles auth for you), and prints the GCS URIs of
-the resulting mask + explainability outputs. Download them with:
+the Vertex AI SDK (which handles auth for you), and prints the lesion
+statistics plus the GCS URIs of the resulting mask and uncertainty map.
+Download them with:
     gsutil cp gs://.../013_pred.nii.gz .
 and open in any NIfTI viewer (e.g. ITK-SNAP, 3D Slicer, or nibabel/matplotlib).
 """
@@ -30,9 +31,14 @@ def main():
     p.add_argument("--case-id", default="test_case")
     p.add_argument("--tp1", required=True, help="local path to timepoint-1 FLAIR NIfTI")
     p.add_argument("--tp2", required=True, help="local path to timepoint-2 FLAIR NIfTI")
-    p.add_argument("--mc-dropout", action="store_true", default=True)
-    p.add_argument("--no-explain", action="store_true",
-                    help="skip Grad-CAM++/attention maps, mask + uncertainty only")
+    # store_true combined with default=True can never be switched off, so the
+    # negative flag is the one that has to carry the signal here.
+    p.add_argument("--no-mc-dropout", action="store_true",
+                    help="skip the MC-dropout uncertainty map (one forward pass, faster)")
+    p.add_argument("--explain", action="store_true",
+                    help="also request Grad-CAM++/attention maps. Research use only - "
+                         "neither held up as an explanation of this model, and they roughly "
+                         "double the request's GPU time. See README.md.")
     args = p.parse_args()
 
     aiplatform.init(project=args.project, location=args.region)
@@ -46,8 +52,8 @@ def main():
         "case_id": args.case_id,
         "tp1_uri": tp1_uri,
         "tp2_uri": tp2_uri,
-        "mc_dropout": args.mc_dropout,
-        "explain": not args.no_explain,
+        "mc_dropout": not args.no_mc_dropout,
+        "explain": args.explain,
         "output_uri_prefix": f"gs://{args.bucket}/ms-lesion/predictions/{args.case_id}",
     }
     print(f"[test] calling endpoint {args.endpoint_id} ...")

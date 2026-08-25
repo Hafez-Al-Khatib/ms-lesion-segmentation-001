@@ -9,9 +9,21 @@
 FROM us-docker.pkg.dev/vertex-ai/training/pytorch-gpu.2-4.py310:latest
 
 WORKDIR /app
+# Every version specifier is QUOTED. RUN uses shell form, so an unquoted
+# `monai>=1.4.0` is parsed by /bin/sh as `pip install monai` with stdout
+# redirected into a file named `=1.4.0` - which silently installed whatever
+# MONAI was newest at build time rather than honouring the floor at all.
+#
+# MONAI is pinned exactly: the checkpoint is a state_dict against MONAI's
+# AttentionUnet, so a future release that renames or restructures a submodule
+# becomes a load_state_dict key error at container startup - an endpoint that
+# deploys, then fails its health check. This is the version the checkpoint was
+# trained with. torch/CUDA come from the base image and are deliberately not
+# reinstalled on top of it.
 RUN pip install --no-cache-dir \
-    monai>=1.4.0 nibabel>=5.0 pyyaml matplotlib scikit-image tqdm \
-    fastapi "uvicorn[standard]" google-cloud-storage
+    "monai==1.6.0" "nibabel>=5.0" "pyyaml>=6.0" "matplotlib>=3.7" \
+    "scikit-image>=0.21" "tqdm" \
+    "fastapi" "uvicorn[standard]" "google-cloud-storage"
 
 COPY src/ ./src/
 COPY configs/ ./configs/

@@ -23,6 +23,15 @@ from .config import load_config
 from .data import find_cases
 from .model import build_model
 
+# Voxel-wise MC-dropout std below this is numerical noise, not real model
+# disagreement: measured on a real case, ~99.9% of voxels sit near 1e-6 with
+# a handful of genuine values reaching ~0.43. Any count or overlay built from
+# the uncertainty map has to be thresholded here, or the noise floor
+# dominates it completely. Defined once, next to where uncertainty is
+# produced, so the local web tool and the Vertex endpoint report the same
+# number for the same volume.
+UNC_MIN_SHOW = 0.02
+
 
 def _enable_mc_dropout(model):
     """Put only Dropout layers into train mode (for MC-dropout stochasticity

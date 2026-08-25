@@ -3,9 +3,17 @@
 This deploys a **live, always-on prediction endpoint** on Vertex AI. Because
 the model works on large 3D volumes (not small JSON payloads), requests
 reference input files already in Google Cloud Storage (GCS) and the endpoint
-writes its outputs (segmentation mask, Grad-CAM++ heatmap, attention maps,
-uncertainty map, PNG overlay) back to GCS too - see `vertex/serve.py` for the
-exact request/response format.
+writes its outputs back to GCS - see `vertex/serve.py` for the exact
+request/response format.
+
+**Outputs per request:** the segmentation mask and the MC-dropout uncertainty
+map, plus lesion statistics in the JSON response. Grad-CAM++ / attention maps
+are still available behind `"explain": true`, but they are **off by default**
+and are not for clinical presentation - see
+[Interpretability](../docs/MODEL.md#8-interpretability-what-was-tried-and-what-ships).
+
+For what the model is, how it was trained, and what its numbers actually mean,
+read **[`docs/MODEL.md`](../docs/MODEL.md)** before presenting this to anyone.
 
 Run every command below on the machine where you're authenticated into the
 target GCP project (not necessarily the machine training ran on).
@@ -13,6 +21,21 @@ target GCP project (not necessarily the machine training ran on).
 **Cost warning:** step 8 deploys a GPU-backed instance that bills
 continuously while it's up, whether or not it's actively serving requests.
 Step 10 shows how to tear it down when you're done testing.
+
+## What you have to bring from the training machine
+
+The trained checkpoint is **not in this repository** (`.gitignore` excludes
+`runs/` - it is a ~70MB derived work of DUA-restricted data). Cloning the repo
+gets you the code only. Step 5 uploads the checkpoint to GCS directly from the
+machine that trained it; everything else can be done from anywhere.
+
+The current model is **epoch 439** (`runs/best.pt`, 70,469,726 bytes). Confirm
+you are shipping that one and not an older checkpoint still sitting in `runs/`:
+
+```bash
+python -c "import torch; c=torch.load('runs/best.pt', map_location='cpu'); print(c['epoch'], c['best_dice'])"
+# expect: 439 0.4790521562099457
+```
 
 ## 0. One-time setup
 
@@ -69,6 +92,10 @@ accordingly, and don't be surprised if step 8 fails on quota alone.
 gsutil mb -l us-central1 gs://YOUR_BUCKET_NAME
 ```
 
+This bucket will hold patient scans and predictions derived from them. Keep it
+private (uniform bucket-level access, no `allUsers`), and in a region your data
+agreement allows.
+
 ## 5. Upload the trained checkpoint
 
 From the machine that has `runs/best.pt` (the training machine):
@@ -90,6 +117,12 @@ gcloud builds submit \
 This takes a few minutes (it's building a PyTorch+CUDA base image plus our
 deps). Run it from the project root (the directory containing `src/`,
 `configs/`, `vertex/`), not from inside `vertex/`.
+
+MONAI is pinned to `1.6.0` in `Dockerfile.serve` deliberately: the checkpoint
+is a state_dict against MONAI's `AttentionUnet`, so a newer MONAI that
+restructures that network becomes a `load_state_dict` key error at container
+startup - an endpoint that deploys and then fails its health check. Don't
+relax that pin without re-testing a real prediction.
 
 ## 7. Install the Python deps this deploy script needs
 
@@ -115,36 +148,59 @@ step and for tearing it down later.
 ## 9. Test it
 
 You need one real test case: two FLAIR NIfTI files (same patient, two
-timepoints). If you don't have your own, ask for a sample pair from the
-training dataset (`data/images/<case>_tp1.nii.gz` / `_tp2.nii.gz`).
+timepoints). If you don't have your own, use a pair from the dataset
+(`data/images/<case>_tp1.nii.gz` / `_tp2.nii.gz`).
 
 ```bash
 python vertex/test_endpoint.py \
     --project PROJECT_ID \
     --bucket YOUR_BUCKET_NAME \
     --endpoint-id ENDPOINT_ID \
-    --case-id 013 \
-    --tp1 /path/to/013_tp1.nii.gz \
-    --tp2 /path/to/013_tp2.nii.gz
+    --case-id 021 \
+    --tp1 /path/to/021_tp1.nii.gz \
+    --tp2 /path/to/021_tp2.nii.gz
 ```
 
-It prints a JSON response with GCS URIs for the mask and explainability
-outputs. Download and view them:
+A healthy response looks like this (real numbers for case 021):
+
+```json
+{"predictions": [{
+  "case_id": "021",
+  "lesion_voxel_count": 1125,
+  "lesion_volume_ml": 1.125,
+  "max_uncertainty": 0.368,
+  "uncertain_voxels": 472,
+  "model_epoch": 439,
+  "mask_uri": "gs://YOUR_BUCKET/ms-lesion/predictions/021/021_pred.nii.gz",
+  "uncertainty_uri": "gs://YOUR_BUCKET/ms-lesion/predictions/021/021_uncertainty.nii.gz",
+  "disclaimer": "Research prototype, not an FDA-cleared diagnostic device. ..."
+}]}
+```
+
+**Check `model_epoch` in the response.** It is read from the checkpoint the
+container actually loaded, so it's the one reliable way to catch having
+deployed a stale `best.pt` from the bucket. It should read `439`.
+
+`uncertain_voxels` moves by a few percent between identical requests. That is
+expected, not a fault: MC-dropout is stochastic by construction.
+
+Download and view the outputs:
 
 ```bash
-gsutil cp gs://YOUR_BUCKET_NAME/ms-lesion/predictions/013/013_overlay.png .
-gsutil cp gs://YOUR_BUCKET_NAME/ms-lesion/predictions/013/013_pred.nii.gz .
+gsutil cp gs://YOUR_BUCKET_NAME/ms-lesion/predictions/021/021_pred.nii.gz .
 ```
 
-The PNG opens in any image viewer. The `.nii.gz` mask/heatmap files open in
-a NIfTI viewer (ITK-SNAP, 3D Slicer, or `nibabel` + `matplotlib` in Python)
-overlaid on the original FLAIR.
+The `.nii.gz` files open in any NIfTI viewer (ITK-SNAP, 3D Slicer, or
+`nibabel` + `matplotlib`) overlaid on the FLAIR. They are written at **1mm
+isotropic RAS with the resampled affine**, not the input file's geometry -
+which is what makes them land in the correct anatomical place when overlaid
+(see `resampled_affine` in `src/infer.py`).
 
-**Known limitation, not a bug to chase:** the Grad-CAM++ heatmap uses a
-whole-volume mean-pooled score, which tends to produce a diffuse signal
-rather than tight lesion-specific localization - a known characteristic of
-this scoring approach on such a sparse target, not a defect in the
-deployment itself.
+Add `--explain` to also request Grad-CAM++ and attention maps. Research use
+only: on review, Grad-CAM was dominated by convolution boundary-padding
+artifacts and the attention gates trace the skull boundary rather than lesion
+tissue. Do not put them in front of a clinician as "why the model decided
+this". They also roughly double the GPU time of the request.
 
 ## 10. Tear down when you're done (stop the GPU billing)
 
@@ -161,6 +217,17 @@ endpoint.delete()
 
 Or via console: Vertex AI > Online prediction > Endpoints > select it >
 Undeploy model, then delete the endpoint.
+
+## If something fails
+
+| Symptom | Cause |
+|---|---|
+| Deploy fails at step 8 with a quota message | GPU quota is 0 for that accelerator/region - see step 3 |
+| Endpoint deploys but never becomes healthy | The container returns 503 from `/health` until the model finishes loading. Check Cloud Logging for the `[serve] model loaded ...` line; if it never appears, the checkpoint download or `load_state_dict` failed |
+| `load_state_dict` key errors in the logs | Container MONAI differs from the training version - keep the `monai==1.6.0` pin (step 6) |
+| `no output_uri_prefix in the request and OUTPUT_GCS_PREFIX not set` | Pass `output_uri_prefix` per instance, or set `--output-gcs-prefix` at deploy time |
+| Prediction fails with a GCS 403 | The endpoint's service account needs read/write on the bucket |
+| `model_epoch` is not 439 | The bucket holds an older `best.pt` - re-run step 5 |
 
 ## Request / response reference
 
