@@ -16,6 +16,7 @@ data_1mm/
 explain/
 preds/
 samples/
+smoketest/
 *.nii
 *.nii.gz
 

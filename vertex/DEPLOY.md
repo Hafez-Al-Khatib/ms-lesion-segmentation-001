@@ -29,13 +29,40 @@ The trained checkpoint is **not in this repository** (`.gitignore` excludes
 gets you the code only. Step 5 uploads the checkpoint to GCS directly from the
 machine that trained it; everything else can be done from anywhere.
 
-The current model is **epoch 439** (`runs/best.pt`, 70,469,726 bytes). Confirm
-you are shipping that one and not an older checkpoint still sitting in `runs/`:
+The current model is **epoch 439**. Confirm you are shipping that one and not
+an older checkpoint still sitting in `runs/`:
 
 ```bash
 python -c "import torch; c=torch.load('runs/best.pt', map_location='cpu'); print(c['epoch'], c['best_dice'])"
 # expect: 439 0.4790521562099457
 ```
+
+### Ship the serving checkpoint, not the training one
+
+A training checkpoint carries AdamW's optimizer state, which is two extra
+tensors per parameter - **twice the size of the weights themselves**. Of
+`best.pt`'s 70.5MB, 47MB is resume state that inference never reads.
+
+```bash
+python scripts/strip_checkpoint.py runs/best.pt --out runs/best_serving.pt
+# 70.5MB -> 23.5MB (67% smaller)
+```
+
+The weight tensors are copied unchanged and the fields the server reads
+(`epoch`, `best_dice`, `config`) are kept, so predictions are bit-identical -
+verified on case 021: same 1125 lesion voxels, identical probability map. Keep
+the full checkpoint locally if you might train further; the slim one cannot
+resume training.
+
+Upload whichever you use as `runs/best.pt` in step 5 so the rest of the
+commands read the same.
+
+### Nothing else goes to GCS
+
+Only the checkpoint, and later one test case. **The dataset is never
+uploaded** - not `data/` (5.3GB), not `data_1mm/` (1.8GB), not the raw case
+folders. The endpoint receives one pair of scans per request; there is no
+training or batch job in this deployment that would need the corpus.
 
 ## Deploying from the packaged ZIP (e.g. in Cloud Shell)
 
@@ -125,7 +152,9 @@ agreement allows.
 
 ## 5. Upload the trained checkpoint
 
-From the machine that has `runs/best.pt` (the training machine):
+This is the only large file the deployment needs - ~23.5MB if you stripped it,
+70.5MB if not.
+
 ```bash
 gsutil cp runs/best.pt gs://YOUR_BUCKET_NAME/ms-lesion/runs/best.pt
 ```
@@ -194,9 +223,29 @@ step and for tearing it down later.
 
 ## 9. Test it
 
-You need one real test case: two FLAIR NIfTI files (same patient, two
-timepoints). If you don't have your own, use a pair from the dataset
-(`data/images/<case>_tp1.nii.gz` / `_tp2.nii.gz`).
+### First, a smoke test with no patient data
+
+The MSSEG-2 data is DUA-restricted, so putting real scans into a cloud project
+- especially someone else's - is a data-sharing decision. Verify the
+deployment works before you have to make it:
+
+```bash
+python scripts/make_smoketest_pair.py --out smoketest      # 2 x 3.1MB, synthetic
+
+python vertex/test_endpoint.py     --project PROJECT_ID --bucket YOUR_BUCKET_NAME --endpoint-id ENDPOINT_ID     --case-id smoketest     --tp1 smoketest/synthetic_tp1.nii.gz --tp2 smoketest/synthetic_tp2.nii.gz
+```
+
+A 200 with a sane body proves the whole chain: GCS download, preprocessing,
+sliding-window inference, MC-dropout, NIfTI writing, GCS upload, response
+shape. It proves **nothing about model quality** - these are ellipsoids with
+bright blobs, not brains, and the mask that comes back is not a clinical
+result. Model quality lives in `docs/MODEL.md`.
+
+### Then, a real case
+
+Two FLAIR NIfTI files, same patient, two timepoints, already co-registered
+(the model does no registration - see docs/MODEL.md). From the dataset that is
+`data/images/<case>_tp1.nii.gz` / `_tp2.nii.gz`.
 
 ```bash
 python vertex/test_endpoint.py \

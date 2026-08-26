@@ -75,6 +75,8 @@ vertex/serve.py            Vertex AI online-prediction server
 vertex/DEPLOY.md           full deployment runbook
 scripts/prepare_msseg.py   arrange the downloaded dataset into images/ + labels/
 scripts/cache_resampled.py one-time RAS/1mm cache (large speed + memory win)
+scripts/strip_checkpoint.py serving-only checkpoint (70.5MB -> 23.5MB)
+scripts/make_smoketest_pair.py synthetic pair for testing a deployment
 eval_compare.py            honest A/B evaluation of two checkpoints
 ```
 
