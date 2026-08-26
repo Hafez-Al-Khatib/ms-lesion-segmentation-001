@@ -456,8 +456,10 @@ document.getElementById('analyzeBtn').onclick = async () => {
     if (data.max_uncertainty != null) {
       document.getElementById('statUncertainty').title = 'peak voxel uncertainty ' + data.max_uncertainty;
     }
-    document.getElementById('modelLine').textContent =
-      `Model checkpoint: epoch ${data.model_info.epoch} · validation dice ${Number(data.model_info.validation_dice).toFixed(4)}`;
+    const mi = data.model_info || {};
+    document.getElementById('modelLine').textContent = mi.validation_dice != null
+      ? `Model checkpoint: epoch ${mi.epoch} · validation dice ${Number(mi.validation_dice).toFixed(4)}`
+      : `Model checkpoint: epoch ${mi.epoch ?? 'unknown'}`;
 
     const idxs = data.images.slice_indices;
     renderRow('rowMask', data.images.mask, idxs);

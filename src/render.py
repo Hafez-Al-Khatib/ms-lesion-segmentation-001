@@ -1,4 +1,9 @@
-"""Clean slice-image rendering for the web UI.
+"""Clean slice-image rendering of a prediction.
+
+Shared by the local review tool (webapp/app.py) and the Vertex AI endpoint
+(vertex/serve.py, when a request asks for rendered previews), so a mask looks
+the same wherever it is displayed. Lives in src/ rather than webapp/ for that
+reason: vertex/ must not have to import the local web tool to draw a slice.
 
 Deliberately does not use matplotlib figures (no axes, borders, titles baked
 into the image) - just composes FLAIR + overlay slices via PIL/numpy, so the
@@ -13,7 +18,7 @@ from PIL import Image, ImageDraw
 from scipy import ndimage
 import matplotlib
 
-from src.infer import UNC_MIN_SHOW  # noqa: F401  (re-exported for webapp.app)
+from .infer import UNC_MIN_SHOW  # noqa: F401  (re-exported for callers)
 
 # Uncertainty is the voxel-wise std of the lesion probability across MC-dropout
 # passes, so it lives on an absolute [0, 0.5] scale (0.5 being the max possible

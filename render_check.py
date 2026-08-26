@@ -11,7 +11,7 @@ import numpy as np
 import nibabel as nib
 from src.config import load_config
 from src.infer import preprocess
-from webapp.render import render_result_images
+from src.render import render_result_images
 
 CASE = sys.argv[1] if len(sys.argv) > 1 else "016"
 cfg = load_config("configs/config.yaml")

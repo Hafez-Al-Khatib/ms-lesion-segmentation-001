@@ -322,6 +322,58 @@ artifacts and the attention gates trace the skull boundary rather than lesion
 tissue. Do not put them in front of a clinician as "why the model decided
 this". They also roughly double the GPU time of the request.
 
+## 9b. Point the review UI at the endpoint
+
+The browser tool in `webapp/` normally loads `runs/best.pt` and runs inference
+itself. Set `MS_WEBAPP_BACKEND=vertex` and it instead delegates every request
+to your deployed endpoint - same interface, no model loaded locally, no GPU
+needed on whatever machine serves the page:
+
+```bash
+MS_WEBAPP_BACKEND=vertex GCP_PROJECT=$PROJECT GCP_REGION=us-central1 GCS_BUCKET=$BUCKET VERTEX_ENDPOINT_ID=1234567890     uvicorn webapp.app:app --port 8000
+```
+
+Open http://localhost:8000. Confirm which backend is live at
+`/api/health` - it reports `"backend": "vertex"`.
+
+Per request the gateway uploads the two scans to
+`gs://$BUCKET/ms-lesion/webapp-inputs/<run-id>/`, calls the endpoint, pulls
+the mask and uncertainty NIfTI back, renders the slice previews, and
+**deletes the uploaded scans** (set `MS_WEBAPP_KEEP_UPLOADS=1` to retain them
+for debugging). Predictions are kept under `ms-lesion/predictions/<run-id>/`.
+
+Rendering happens in the gateway rather than the endpoint on purpose: slice
+previews for one case measure ~2.5MB, and Vertex caps responses at
+[1.5MB](https://cloud.google.com/vertex-ai/docs/predictions/custom-container-requirements)
+on a shared public endpoint - `rawPredict` included. Returning them inline
+would fail at runtime, not merely waste bandwidth.
+
+### Why a server has to sit in the middle
+
+A Vertex endpoint needs a Google OAuth token on every request and serves no
+CORS headers, so a browser cannot call it directly. Something server-side has
+to hold the credentials; this gateway is that thing. Static hosting for the
+page alone is not an option.
+
+### Giving it a shareable URL
+
+Running it locally is enough for a demo you drive yourself. For a URL someone
+else can open, Cloud Run is the natural host - it scales to zero, so it costs
+nothing while idle (unlike the endpoint, which bills continuously):
+
+```bash
+gcloud run deploy ms-lesion-ui --source .     --region us-central1 --no-allow-unauthenticated     --set-env-vars MS_WEBAPP_BACKEND=vertex,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET,VERTEX_ENDPOINT_ID=1234567890
+```
+
+The service account needs `roles/aiplatform.user` on the project and
+read/write on the bucket.
+
+**Keep `--no-allow-unauthenticated`.** This page accepts brain MRI uploads and
+displays predictions; a public URL means anyone can push patient data through
+your endpoint and run up GPU time. Grant access per user with
+`gcloud run services add-iam-policy-binding ms-lesion-ui --member=user:... --role=roles/run.invoker`,
+or reach it over `gcloud run services proxy ms-lesion-ui`.
+
 ## 10. Tear down when you're done (stop the GPU billing)
 
 ```bash

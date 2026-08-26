@@ -1,37 +1,50 @@
-"""Local web tool: upload paired FLAIR timepoints (or pick a sample case),
-get back a lesion segmentation mask + Grad-CAM++ / uncertainty maps rendered
-for browser viewing, plus lesion volume stats and general workflow reference
+"""Browser review tool: upload paired FLAIR timepoints (or pick a sample
+case), get back a lesion segmentation mask + uncertainty map rendered for
+browser viewing, plus lesion volume stats and general workflow reference
 notes.
 
 Run:
     uvicorn webapp.app:app --reload --port 8000
 Then open http://localhost:8000
 
-This is a *local* companion to vertex/serve.py, not a replacement for it -
-same core prediction logic (src.infer / src.interpret), but built for
-interactive browser use (file upload, in-browser image display) rather than
-the GCS-URI-based Vertex AI serving contract. Point ANALYZE_URL in the
-frontend at a deployed Vertex endpoint later if you want this same UI to
-call the live service instead of running inference locally.
+Two backends, chosen with MS_WEBAPP_BACKEND:
+
+  local  (default)  Loads runs/best.pt and runs inference in this process.
+                    Needs a GPU (or patience) on whatever machine serves the
+                    UI. No cloud resources involved.
+
+  vertex            Delegates inference to a deployed Vertex AI endpoint:
+                    uploads the scans to GCS, calls the endpoint, and renders
+                    the returned mask. No model is loaded here at all, so the
+                    UI can run anywhere - and the GPU exists in exactly one
+                    place, the endpoint you already pay for.
+
+    MS_WEBAPP_BACKEND=vertex \
+    GCP_PROJECT=my-project GCP_REGION=us-central1 \
+    GCS_BUCKET=my-bucket VERTEX_ENDPOINT_ID=1234567890 \
+        uvicorn webapp.app:app --port 8000
+
+The frontend is identical either way - it only ever talks to /api/analyze on
+this server. That indirection is not optional for the Vertex case: a Vertex
+endpoint requires a Google OAuth token per request and does not serve CORS
+headers, so a browser cannot call it directly. Something server-side has to
+hold the credentials, and this is it.
 """
+import json
 import os
 import shutil
 import tempfile
+import uuid
 
-import numpy as np
-import nibabel as nib
-import torch
 from fastapi import FastAPI, UploadFile, Form, File
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from src.config import load_config
-from src.model import build_model
-from src.infer import preprocess, predict_volume
-from webapp.render import render_result_images, UNC_MIN_SHOW
-
 APP_DIR = os.path.dirname(__file__)
 PROJECT_ROOT = os.path.dirname(APP_DIR)
+
+# "local" runs the model here; "vertex" calls a deployed endpoint.
+BACKEND = os.environ.get("MS_WEBAPP_BACKEND", "local").lower()
 
 app = FastAPI(title="MS Lesion Analysis")
 app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
@@ -52,8 +65,26 @@ NEXT_STEPS = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# startup
+# ---------------------------------------------------------------------------
+
 @app.on_event("startup")
-def load_model():
+def startup():
+    if BACKEND == "vertex":
+        _init_vertex()
+    else:
+        _load_local_model()
+
+
+def _load_local_model():
+    # Imported here, not at module scope: in vertex mode this process never
+    # touches torch/MONAI, which is what lets the UI run on a small CPU-only
+    # host next to a GPU endpoint.
+    import torch
+    from src.config import load_config
+    from src.model import build_model
+
     cfg = load_config(os.path.join(PROJECT_ROOT, "configs", "config.yaml"))
     # MS_WEBAPP_DEVICE=cpu lets this run alongside a GPU training job without
     # competing for VRAM (inference is ~50s on CPU vs ~30s on GPU - slower but
@@ -71,9 +102,41 @@ def load_model():
     model.eval()
     _state.update(cfg=cfg, device=device, model=model,
                    epoch=ckpt.get("epoch"), best_dice=ckpt.get("best_dice"))
-    print(f"[webapp] model loaded (epoch {ckpt.get('epoch')}, "
+    print(f"[webapp] local backend: model loaded (epoch {ckpt.get('epoch')}, "
           f"val dice {ckpt.get('best_dice'):.4f}) on {device}")
 
+
+def _init_vertex():
+    from google.cloud import aiplatform, storage
+
+    missing = [k for k in ("GCP_PROJECT", "GCS_BUCKET", "VERTEX_ENDPOINT_ID")
+               if not os.environ.get(k)]
+    if missing:
+        raise RuntimeError(
+            f"MS_WEBAPP_BACKEND=vertex needs these env vars: {', '.join(missing)}")
+
+    project = os.environ["GCP_PROJECT"]
+    region = os.environ.get("GCP_REGION", "us-central1")
+    aiplatform.init(project=project, location=region)
+
+    _state.update(
+        vertex_endpoint=aiplatform.Endpoint(os.environ["VERTEX_ENDPOINT_ID"]),
+        gcs=storage.Client(project=project),
+        bucket=os.environ["GCS_BUCKET"],
+        # Scans uploaded through the browser are deleted from GCS once the
+        # prediction returns. They are patient images and the endpoint has no
+        # further use for them; set MS_WEBAPP_KEEP_UPLOADS=1 to retain them
+        # for debugging.
+        keep_uploads=os.environ.get("MS_WEBAPP_KEEP_UPLOADS", "").lower()
+                     in ("1", "true", "yes"),
+    )
+    print(f"[webapp] vertex backend: endpoint {os.environ['VERTEX_ENDPOINT_ID']} "
+          f"in {region}, staging via gs://{os.environ['GCS_BUCKET']}")
+
+
+# ---------------------------------------------------------------------------
+# routes
+# ---------------------------------------------------------------------------
 
 @app.get("/", response_class=HTMLResponse)
 def index():
@@ -83,14 +146,21 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok" if "model" in _state else "loading",
+    ready = "model" in _state or "vertex_endpoint" in _state
+    return {"status": "ok" if ready else "loading",
+            "backend": BACKEND,
             "model_epoch": _state.get("epoch"),
             "model_val_dice": _state.get("best_dice")}
 
 
 @app.get("/api/cases")
 def list_cases():
+    # Sample cases come from a local copy of the dataset. In vertex mode that
+    # copy usually isn't present (and shouldn't need to be), so the picker
+    # just comes back empty and the UI falls back to upload.
     img_dir = os.path.join(PROJECT_ROOT, "data", "images")
+    if not os.path.isdir(img_dir):
+        return {"cases": []}
     ids = sorted({f.split("_tp1")[0] for f in os.listdir(img_dir) if "_tp1" in f})
     return {"cases": ids}
 
@@ -100,8 +170,6 @@ async def analyze(case_id: str = Form(default=None),
                    tp1_file: UploadFile = File(default=None),
                    tp2_file: UploadFile = File(default=None),
                    mc_dropout: bool = Form(default=True)):
-    cfg, device, model = _state["cfg"], _state["device"], _state["model"]
-
     with tempfile.TemporaryDirectory() as tmp:
         if case_id:
             img_dir = os.path.join(PROJECT_ROOT, "data", "images")
@@ -122,55 +190,175 @@ async def analyze(case_id: str = Form(default=None),
                                  status_code=400)
 
         try:
-            image = preprocess([tp1_path, tp2_path], cfg)
-        except Exception as e:
-            return JSONResponse({"error": f"failed to load/preprocess input: {e}"}, status_code=400)
+            if BACKEND == "vertex":
+                return _analyze_vertex(case_id, tp1_path, tp2_path, mc_dropout, tmp)
+            return _analyze_local(case_id, tp1_path, tp2_path, mc_dropout)
+        except FileNotFoundError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
 
-        x = image.unsqueeze(0).to(device).float()
-        ref = nib.load(tp1_path)
-        # NOT ref.header.get_zooms() - that's the *original* file's spacing.
-        # The Spacingd transform in preprocess() always resamples to 1mm
-        # isotropic before the mask is computed, so every voxel in `mask`
-        # below is exactly 1mm^3 regardless of the input scan's native
-        # resolution.
-        voxel_vol_mm3 = 1.0
 
-        prob, unc = predict_volume(model, image, cfg, device, mc_dropout=mc_dropout)
-        thr = cfg["inference"]["threshold"]
-        mask = (prob > thr).numpy()[0].astype(np.uint8)  # (H,W,D), already at 1mm spacing
-        uncertainty = unc.numpy()[0].astype(np.float32) if unc is not None else None
+# ---------------------------------------------------------------------------
+# local backend
+# ---------------------------------------------------------------------------
 
-        # Grad-CAM++/attention maps are computed but deliberately not shown
-        # here: neither held up under visual review (Grad-CAM was dominated
-        # by conv boundary-padding artifacts outside the brain even after
-        # fixing the scoring function; the attention gates trace the skull
-        # boundary rather than lesion-relevant regions - a real property of
-        # how they function in this architecture, not a bug). Shipping
-        # either as a labeled "explainability" feature for physicians would
-        # risk being actively misleading. The mask and uncertainty map are
-        # the two outputs that held up under review, so those are what's
-        # shown. See src/interpret.py's run_explain if you want the raw
-        # Grad-CAM/attention NIfTI files for research use anyway.
-        flair_tp1 = image[0].numpy()  # channel 0 = timepoint 1, post-normalization
-        images = render_result_images(flair_tp1, mask, uncertainty)
+def _analyze_local(case_id, tp1_path, tp2_path, mc_dropout):
+    import numpy as np
+    from src.infer import preprocess, predict_volume
+    from src.render import render_result_images, UNC_MIN_SHOW
 
-        lesion_voxels = int(mask.sum())
-        # Report PEAK uncertainty and how many voxels are genuinely uncertain,
-        # not the volume mean. The mean is taken over a volume that is
-        # >99.9% confident background, so it always rounds to 0.0000 and told
-        # the reader nothing (it displayed a flat "0" even on cases carrying
-        # hundreds of high-uncertainty voxels). Peak + count is the actionable
-        # form: "there are N voxels the model is unsure about".
-        return {
-            "case_id": case_id,
-            "lesion_voxel_count": lesion_voxels,
-            "lesion_volume_ml": round(lesion_voxels * voxel_vol_mm3 / 1000.0, 3),
-            "max_uncertainty": (round(float(uncertainty.max()), 3)
-                                 if uncertainty is not None else None),
-            "uncertain_voxels": (int((uncertainty >= UNC_MIN_SHOW).sum())
-                                  if uncertainty is not None else None),
-            "images": images,
-            "next_steps": NEXT_STEPS,
-            "model_info": {"epoch": _state.get("epoch"),
-                            "validation_dice": _state.get("best_dice")},
-        }
+    cfg, device, model = _state["cfg"], _state["device"], _state["model"]
+
+    try:
+        image = preprocess([tp1_path, tp2_path], cfg)
+    except Exception as e:
+        return JSONResponse({"error": f"failed to load/preprocess input: {e}"}, status_code=400)
+
+    prob, unc = predict_volume(model, image, cfg, device, mc_dropout=mc_dropout)
+    thr = cfg["inference"]["threshold"]
+    mask = (prob > thr).numpy()[0].astype(np.uint8)  # (H,W,D), already at 1mm spacing
+    uncertainty = unc.numpy()[0].astype(np.float32) if unc is not None else None
+
+    # Grad-CAM++/attention maps are computed but deliberately not shown
+    # here: neither held up under visual review (Grad-CAM was dominated
+    # by conv boundary-padding artifacts outside the brain even after
+    # fixing the scoring function; the attention gates trace the skull
+    # boundary rather than lesion-relevant regions - a real property of
+    # how they function in this architecture, not a bug). Shipping
+    # either as a labeled "explainability" feature for physicians would
+    # risk being actively misleading. The mask and uncertainty map are
+    # the two outputs that held up under review, so those are what's
+    # shown. See src/interpret.py's run_explain if you want the raw
+    # Grad-CAM/attention NIfTI files for research use anyway.
+    images = render_result_images(image[0].numpy(), mask, uncertainty)
+
+    lesion_voxels = int(mask.sum())
+    return _response(
+        case_id, lesion_voxels, images,
+        max_unc=round(float(uncertainty.max()), 3) if uncertainty is not None else None,
+        unc_voxels=int((uncertainty >= UNC_MIN_SHOW).sum()) if uncertainty is not None else None,
+        epoch=_state.get("epoch"), val_dice=_state.get("best_dice"))
+
+
+# ---------------------------------------------------------------------------
+# vertex backend
+# ---------------------------------------------------------------------------
+
+def _gcs_upload(local_path, blob_path):
+    bucket = _state["gcs"].bucket(_state["bucket"])
+    bucket.blob(blob_path).upload_from_filename(local_path)
+    return f"gs://{_state['bucket']}/{blob_path}"
+
+
+def _gcs_download(gcs_uri, local_path):
+    blob_path = gcs_uri[len(f"gs://{_state['bucket']}/"):]
+    _state["gcs"].bucket(_state["bucket"]).blob(blob_path).download_to_filename(local_path)
+
+
+def _analyze_vertex(case_id, tp1_path, tp2_path, mc_dropout, tmp):
+    run_id = uuid.uuid4().hex[:12]
+    in_prefix = f"ms-lesion/webapp-inputs/{run_id}"
+    tp1_uri = _gcs_upload(tp1_path, f"{in_prefix}/tp1.nii.gz")
+    tp2_uri = _gcs_upload(tp2_path, f"{in_prefix}/tp2.nii.gz")
+
+    instance = {
+        "case_id": case_id,
+        "tp1_uri": tp1_uri,
+        "tp2_uri": tp2_uri,
+        "output_uri_prefix": f"gs://{_state['bucket']}/ms-lesion/predictions/{run_id}",
+        "mc_dropout": mc_dropout,
+        "explain": False,
+    }
+
+    try:
+        raw = _state["vertex_endpoint"].raw_predict(
+            body=json.dumps({"instances": [instance]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"})
+        body = raw.text if hasattr(raw, "text") else raw.data.decode("utf-8")
+        pred = json.loads(body)["predictions"][0]
+    except Exception as e:
+        return JSONResponse({"error": f"Vertex endpoint call failed: {e}"}, status_code=502)
+    finally:
+        if not _state["keep_uploads"]:
+            _delete_blobs(in_prefix)
+
+    if "error" in pred:
+        return JSONResponse({"error": f"endpoint returned an error: {pred['error']}"},
+                             status_code=502)
+
+    images = _render_from_gcs(pred, tp1_path, tp2_path, tmp)
+
+    return _response(
+        case_id, pred.get("lesion_voxel_count", 0), images,
+        max_unc=pred.get("max_uncertainty"),
+        unc_voxels=pred.get("uncertain_voxels"),
+        epoch=pred.get("model_epoch"), val_dice=_state.get("best_dice"))
+
+
+def _render_from_gcs(pred, tp1_path, tp2_path, tmp):
+    """Draw the slice previews here, from the NIfTI the endpoint wrote.
+
+    The endpoint does not return rendered images, and cannot: one case's
+    previews measured 2.46MB against Vertex's 1.5MB response cap (which
+    applies to rawPredict too). So the mask and uncertainty volumes come back
+    from GCS and are rendered client-side.
+
+    The FLAIR backdrop is re-derived locally with the same preprocess() the
+    endpoint ran, because the mask lives on the 1mm resampled grid rather
+    than the input file's - anything else would overlay the mask on a
+    differently-shaped volume. That costs a CPU resample of the input
+    (seconds, no GPU) plus the download.
+    """
+    import nibabel as nib
+    import numpy as np
+    from src.config import load_config
+    from src.infer import preprocess
+    from src.render import render_result_images
+
+    if "cfg" not in _state:
+        _state["cfg"] = load_config(os.path.join(PROJECT_ROOT, "configs", "config.yaml"))
+    cfg = _state["cfg"]
+
+    mask_local = os.path.join(tmp, "pred.nii.gz")
+    _gcs_download(pred["mask_uri"], mask_local)
+    mask = np.asanyarray(nib.load(mask_local).dataobj).astype(np.uint8)
+
+    uncertainty = None
+    if pred.get("uncertainty_uri"):
+        unc_local = os.path.join(tmp, "unc.nii.gz")
+        _gcs_download(pred["uncertainty_uri"], unc_local)
+        uncertainty = np.asanyarray(nib.load(unc_local).dataobj).astype(np.float32)
+
+    image = preprocess([tp1_path, tp2_path], cfg)
+    return render_result_images(image[0].numpy(), mask, uncertainty)
+
+
+def _delete_blobs(prefix):
+    try:
+        bucket = _state["gcs"].bucket(_state["bucket"])
+        for blob in bucket.list_blobs(prefix=prefix):
+            blob.delete()
+    except Exception as e:  # never fail a prediction over cleanup
+        print(f"[webapp] warning: could not delete {prefix}: {e}")
+
+
+# ---------------------------------------------------------------------------
+
+def _response(case_id, lesion_voxels, images, max_unc, unc_voxels, epoch, val_dice):
+    # Every voxel is 1mm^3 - preprocess() resamples to 1mm isotropic before
+    # inference regardless of the input scan's native spacing - so the count
+    # converts straight to millilitres.
+    #
+    # Uncertainty is reported as PEAK plus a count of genuinely uncertain
+    # voxels, never the volume mean: the mean is taken over a volume that is
+    # >99.9% confident background, so it always rounds to 0.0000 and told the
+    # reader nothing.
+    return {
+        "case_id": case_id,
+        "lesion_voxel_count": lesion_voxels,
+        "lesion_volume_ml": round(lesion_voxels / 1000.0, 3),
+        "max_uncertainty": max_unc,
+        "uncertain_voxels": unc_voxels,
+        "images": images,
+        "next_steps": NEXT_STEPS,
+        "model_info": {"epoch": epoch, "validation_dice": val_dice},
+    }

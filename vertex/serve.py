@@ -34,6 +34,13 @@ Response body (real values for case 021):
          "disclaimer": "Research prototype ..."}
     ]}
 
+This endpoint deliberately returns NO rendered images. Returning slice
+previews inline was measured at 2.46MB for one case, and Vertex caps both
+requests and responses at **1.5MB** on a shared public endpoint - rawPredict
+included - so it would fail at runtime rather than merely being wasteful. A
+browser client renders from the returned NIfTI instead; webapp/app.py's
+vertex backend does exactly that.
+
 `explain` defaults to FALSE. When set true the response additionally carries
 gradcam_uri / attention_uris / overlay_png_uri, but those maps did not hold
 up under review and are not intended for clinical presentation - see the

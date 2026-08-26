@@ -70,7 +70,10 @@ src/model.py               Attention U-Net / SegResNet factory, weighted DiceFoc
 src/train.py               training loop (AMP, cosine LR, val dice, checkpoints)
 src/infer.py               sliding-window inference (+ MC-dropout uncertainty)
 src/interpret.py           Grad-CAM++, attention maps (research use — see note below)
-webapp/                    local browser tool (FastAPI): mask + uncertainty review
+src/render.py              slice rendering shared by the web tool and CLI
+webapp/                    browser tool (FastAPI): mask + uncertainty review.
+                           Runs the model locally, or set MS_WEBAPP_BACKEND=vertex
+                           to delegate to a deployed endpoint
 vertex/serve.py            Vertex AI online-prediction server
 vertex/DEPLOY.md           full deployment runbook
 scripts/prepare_msseg.py   arrange the downloaded dataset into images/ + labels/
