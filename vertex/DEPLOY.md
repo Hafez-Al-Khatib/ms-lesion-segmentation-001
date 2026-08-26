@@ -37,6 +37,31 @@ python -c "import torch; c=torch.load('runs/best.pt', map_location='cpu'); print
 # expect: 439 0.4790521562099457
 ```
 
+## Deploying from the packaged ZIP (e.g. in Cloud Shell)
+
+If you were handed `ms-lesion-deploy-package-ep439.zip`, the checkpoint is
+already inside it and there is nothing to fetch from the training machine.
+
+```bash
+unzip -q ms-lesion-deploy-package-ep439.zip -d ms-lesion
+cd ms-lesion
+ls runs/best.pt configs/config.yaml vertex/serve.py    # sanity check
+```
+
+Cloud Shell specifics worth knowing before you start:
+
+- Its home directory persists (5GB) but **the VM itself is ephemeral** and is
+  reclaimed after ~20 minutes idle. Step 8 waits synchronously for 10-20
+  minutes; run it inside `tmux` (preinstalled) so a dropped tab doesn't kill
+  the wait. The Vertex operation continues server-side either way, but you'd
+  lose the printed endpoint ID.
+- `gcloud`, `gsutil` and `unzip` are preinstalled and already authenticated as
+  your console login, so step 0's `gcloud auth login` is unnecessary there -
+  just set the project.
+- Cloud Shell's system Python is externally managed, so a bare `pip install`
+  (step 7) may refuse with `externally-managed-environment`. Use a venv:
+  `python3 -m venv ~/venv && source ~/venv/bin/activate` first.
+
 ## 0. One-time setup
 
 ```bash
@@ -72,19 +97,21 @@ gcloud services enable \
 ## 3. Check GPU quota (do this before building anything)
 
 New/unused projects often start with **zero** quota for GPU-backed Vertex AI
-custom prediction, which silently blocks deployment at the very last step
-(step 8) after everything else has already worked. Check now:
+online prediction, which silently blocks deployment at the very last step
+(step 8) after everything else has already worked.
 
-```bash
-gcloud compute regions describe us-central1 --project=PROJECT_ID
-```
+Check the **Vertex AI** quota, not Compute Engine. Vertex-managed serving
+runs on Google-managed infrastructure and consumes
+`aiplatform.googleapis.com` quota; a healthy Compute Engine GPU quota tells
+you nothing about whether step 8 will succeed.
 
-Look for a quota named something like `NVIDIA_T4_GPUS` (or whichever
-accelerator you plan to use - see step 8's `--gpu` flag) under that region's
-quota list. If it's 0, request an increase in the console:
-IAM & Admin > Quotas > filter by the GPU type > Edit Quotas. This can take
-anywhere from minutes to a day or two to approve for a new project - plan
-accordingly, and don't be surprised if step 8 fails on quota alone.
+Console > IAM & Admin > Quotas & System Limits, filter the service to
+**Vertex AI API** and the metric to **custom model serving**, then find the
+row for your accelerator and region (e.g. NVIDIA T4, us-central1).
+
+If it reads 0, select the row > Edit Quotas > request an increase. This takes
+anywhere from minutes to a day or two on a new project - plan accordingly,
+and don't be surprised if step 8 fails on quota alone.
 
 ## 4. Create a GCS bucket
 
@@ -109,14 +136,29 @@ gsutil cp runs/best.pt gs://YOUR_BUCKET_NAME/ms-lesion/runs/best.pt
 gcloud artifacts repositories create ms-lesion-repo \
     --repository-format=docker --location=us-central1 --project=PROJECT_ID
 
-gcloud builds submit \
-    --tag us-central1-docker.pkg.dev/PROJECT_ID/ms-lesion-repo/ms-lesion-server \
-    -f vertex/Dockerfile.serve .
+gcloud builds submit --config vertex/cloudbuild.yaml \
+    --substitutions=_IMAGE=us-central1-docker.pkg.dev/PROJECT_ID/ms-lesion-repo/ms-lesion-server \
+    .
 ```
 
-This takes a few minutes (it's building a PyTorch+CUDA base image plus our
-deps). Run it from the project root (the directory containing `src/`,
-`configs/`, `vertex/`), not from inside `vertex/`.
+Run it from the project root (the directory containing `src/`, `configs/`,
+`vertex/`), not from inside `vertex/`.
+
+**Use the config file, not `--tag`.** `gcloud builds submit --tag IMAGE .`
+runs a remote `docker build -t IMAGE .` and requires the Dockerfile to sit at
+the source root - and `gcloud builds submit` has **no `-f`/`--file` flag** to
+point at `vertex/Dockerfile.serve` (that flag belongs to `docker build`).
+Passing one fails with `unrecognized arguments: -f`. `vertex/cloudbuild.yaml`
+does the `-f` inside a build step instead. The quick alternative, if you
+prefer `--tag`, is `cp vertex/Dockerfile.serve Dockerfile` first.
+
+The build takes roughly 10-15 minutes: it pulls a multi-GB PyTorch/CUDA base
+image and pip-installs MONAI on top. `cloudbuild.yaml` raises the build
+timeout to 30 minutes for that reason - the Cloud Build default is 10, and
+this build can exceed it.
+
+`.gcloudignore` keeps patient data and the 70MB checkpoint out of the upload;
+the image never needs the checkpoint, it fetches it from GCS at startup.
 
 MONAI is pinned to `1.6.0` in `Dockerfile.serve` deliberately: the checkpoint
 is a state_dict against MONAI's `AttentionUnet`, so a newer MONAI that
@@ -127,8 +169,13 @@ relax that pin without re-testing a real prediction.
 ## 7. Install the Python deps this deploy script needs
 
 ```bash
+python3 -m venv ~/venv && source ~/venv/bin/activate     # skip if you have your own env
 pip install google-cloud-aiplatform google-cloud-storage
 ```
+
+The venv is not optional on Cloud Shell and other Debian-based images: their
+system Python is marked externally managed, and a bare `pip install` there
+fails with `error: externally-managed-environment`.
 
 ## 8. Deploy to an endpoint
 

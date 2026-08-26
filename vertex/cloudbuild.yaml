@@ -1,0 +1,25 @@
+# Cloud Build config for the serving image.
+#
+# Why this file exists: `gcloud builds submit --tag IMAGE .` runs a remote
+# `docker build -t IMAGE .` and requires the Dockerfile to sit at the SOURCE
+# ROOT. There is no -f/--file flag on `gcloud builds submit` (unlike
+# `docker build`), so a Dockerfile at vertex/Dockerfile.serve cannot be
+# selected that way. This config does the -f for us.
+#
+# Build context stays the project root so the COPY paths in Dockerfile.serve
+# (src/, configs/, vertex/serve.py) resolve.
+#
+#   gcloud builds submit --config vertex/cloudbuild.yaml \
+#       --substitutions=_IMAGE=us-central1-docker.pkg.dev/PROJECT_ID/ms-lesion-repo/ms-lesion-server \
+#       .
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "vertex/Dockerfile.serve", "-t", "${_IMAGE}", "."]
+
+images:
+  - "${_IMAGE}"
+
+# The default build timeout is 10 minutes. This image pulls a multi-GB
+# PyTorch/CUDA base and then pip-installs MONAI on top of it, which regularly
+# runs longer than that on the default machine type.
+timeout: 1800s
