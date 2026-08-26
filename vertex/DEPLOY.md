@@ -92,9 +92,16 @@ Cloud Shell specifics worth knowing before you start:
 ## 0. One-time setup
 
 ```bash
-gcloud auth login
+gcloud auth login                             # not needed in Cloud Shell
 gcloud config set project PROJECT_ID          # replace with your actual project ID
+
+PROJECT=$(gcloud config get-value project)    # later steps use $PROJECT and $BUCKET
 ```
+
+Set `PROJECT` (and `BUCKET`, in step 4) once and the rest of the commands can
+be pasted as written. Both are plain shell variables, so re-export them if
+your session drops - a stale placeholder is the most common way these steps
+fail.
 
 ## 1. Enable billing
 
@@ -143,7 +150,8 @@ and don't be surprised if step 8 fails on quota alone.
 ## 4. Create a GCS bucket
 
 ```bash
-gsutil mb -l us-central1 gs://YOUR_BUCKET_NAME
+BUCKET=your-bucket-name        # globally unique, lowercase
+gsutil mb -l us-central1 gs://$BUCKET
 ```
 
 This bucket will hold patient scans and predictions derived from them. Keep it
@@ -156,19 +164,32 @@ This is the only large file the deployment needs - ~23.5MB if you stripped it,
 70.5MB if not.
 
 ```bash
-gsutil cp runs/best.pt gs://YOUR_BUCKET_NAME/ms-lesion/runs/best.pt
+gsutil cp runs/best.pt gs://$BUCKET/ms-lesion/runs/best.pt
 ```
 
 ## 6. Create an Artifact Registry repo and build the serving container
 
 ```bash
+PROJECT=$(gcloud config get-value project)
+
 gcloud artifacts repositories create ms-lesion-repo \
-    --repository-format=docker --location=us-central1 --project=PROJECT_ID
+    --repository-format=docker --location=us-central1
 
 gcloud builds submit --config vertex/cloudbuild.yaml \
-    --substitutions=_IMAGE=us-central1-docker.pkg.dev/PROJECT_ID/ms-lesion-repo/ms-lesion-server \
-    .
+    --substitutions=_IMAGE=us-central1-docker.pkg.dev/$PROJECT/ms-lesion-repo/ms-lesion-server
 ```
+
+`$PROJECT` rather than a `PROJECT_ID` placeholder on purpose. Leaving the
+placeholder in fails with `could not parse reference`, not a helpful
+not-found: **Docker image references must be lowercase**, so the capitals in
+`PROJECT_ID` make the name invalid before anything is even looked up.
+
+Create the Artifact Registry repo *first*. If it doesn't exist, the build
+runs to completion and only then fails on push - about 12 minutes wasted.
+
+The source argument is omitted because `gcloud builds submit` already
+defaults it to `.`. A trailing `\` followed by a space is a common way to lose
+it silently: the backslash escapes the space instead of continuing the line.
 
 Run it from the project root (the directory containing `src/`, `configs/`,
 `vertex/`), not from inside `vertex/`.
@@ -210,10 +231,10 @@ fails with `error: externally-managed-environment`.
 
 ```bash
 python vertex/deploy_endpoint.py \
-    --project PROJECT_ID \
-    --bucket YOUR_BUCKET_NAME \
-    --image us-central1-docker.pkg.dev/PROJECT_ID/ms-lesion-repo/ms-lesion-server \
-    --checkpoint-gcs-uri gs://YOUR_BUCKET_NAME/ms-lesion/runs/best.pt \
+    --project $PROJECT \
+    --bucket $BUCKET \
+    --image us-central1-docker.pkg.dev/$PROJECT/ms-lesion-repo/ms-lesion-server \
+    --checkpoint-gcs-uri gs://$BUCKET/ms-lesion/runs/best.pt \
     --gpu NVIDIA_TESLA_T4
 ```
 
@@ -232,7 +253,10 @@ deployment works before you have to make it:
 ```bash
 python scripts/make_smoketest_pair.py --out smoketest      # 2 x 3.1MB, synthetic
 
-python vertex/test_endpoint.py     --project PROJECT_ID --bucket YOUR_BUCKET_NAME --endpoint-id ENDPOINT_ID     --case-id smoketest     --tp1 smoketest/synthetic_tp1.nii.gz --tp2 smoketest/synthetic_tp2.nii.gz
+python vertex/test_endpoint.py \
+    --project $PROJECT --bucket $BUCKET --endpoint-id ENDPOINT_ID \
+    --case-id smoketest \
+    --tp1 smoketest/synthetic_tp1.nii.gz --tp2 smoketest/synthetic_tp2.nii.gz
 ```
 
 A 200 with a sane body proves the whole chain: GCS download, preprocessing,
@@ -249,8 +273,8 @@ Two FLAIR NIfTI files, same patient, two timepoints, already co-registered
 
 ```bash
 python vertex/test_endpoint.py \
-    --project PROJECT_ID \
-    --bucket YOUR_BUCKET_NAME \
+    --project $PROJECT \
+    --bucket $BUCKET \
     --endpoint-id ENDPOINT_ID \
     --case-id 021 \
     --tp1 /path/to/021_tp1.nii.gz \
@@ -283,7 +307,7 @@ expected, not a fault: MC-dropout is stochastic by construction.
 Download and view the outputs:
 
 ```bash
-gsutil cp gs://YOUR_BUCKET_NAME/ms-lesion/predictions/021/021_pred.nii.gz .
+gsutil cp gs://$BUCKET/ms-lesion/predictions/021/021_pred.nii.gz .
 ```
 
 The `.nii.gz` files open in any NIfTI viewer (ITK-SNAP, 3D Slicer, or
