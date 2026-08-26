@@ -14,12 +14,18 @@ OUT = "samples"
 os.makedirs(OUT, exist_ok=True)
 
 # (case, why it is included)
+# All 8 validation cases, worst included. Numbers are measured, not
+# remembered - regenerate them with the per-case evaluation before editing.
 CASES = [
-    ("024", "best case - dice 0.78"),
-    ("016", "good case - dice 0.68"),
-    ("018", "most improved by retraining - dice 0.12 -> 0.38"),
-    ("013", "FAILURE case - 20-voxel lesion, dice 0.00"),
-    ("015", "true negative - no lesions present, model predicts none"),
+    ("024", "BEST - dice 0.78, all 6 lesions found, zero false-positive clusters"),
+    ("016", "good - dice 0.68, 5 of 6 lesions found, 2 spurious clusters"),
+    ("020", "smallest lesion found - 55 voxels, dice 0.61, no false positives"),
+    ("021", "middling - dice 0.43, 3 of 4 lesions; predicted volume matches GT "
+            "within 6% purely by coincidence (only 42% of voxels on lesion)"),
+    ("018", "worst false-positive burden - dice 0.38, 8 spurious clusters"),
+    ("013", "FAILURE - 20-voxel lesion missed completely, dice 0.00"),
+    ("019", "FAILURE - ground truth has NO lesions, model invents 311 voxels"),
+    ("015", "true negative - no lesions, model correctly predicts none"),
 ]
 
 results = {}
@@ -79,7 +85,8 @@ html = f"""<!doctype html><meta charset="utf-8"><title>MS Lesion - sample output
 </style>
 <h1>MS Lesion Analysis &mdash; sample outputs</h1>
 <div class="sub">Red = predicted lesion at true extent; yellow ring = locator for small findings.
-Includes the model's failure case, not only its best.</div>
+All 8 validation cases, best and worst - nothing cherry-picked. Case 019 is a scan with no
+lesions at all in the ground truth: everything the model draws there is wrong.</div>
 {''.join(rows)}"""
 with open(os.path.join(OUT, "overview.html"), "w", encoding="utf-8") as f:
     f.write(html)

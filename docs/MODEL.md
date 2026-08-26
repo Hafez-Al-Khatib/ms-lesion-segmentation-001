@@ -264,9 +264,39 @@ the same 16 lesions are found with 27 fewer spurious clusters to dismiss.
 
 Reproduce with `python eval_compare.py runs/baseline_epoch314_dice0.527.pt runs/best.pt`.
 
-**Per-case behaviour is uneven** — best 0.78, worst 0.00 on a 20-voxel lesion.
-And predicted volume can look accurate while being wrong: on case 021 the
-predicted 1.125 mL matched ground truth (1.066 mL) within 6%, but only 44% of
+### Per case
+
+| case | GT voxels | predicted | Dice | lesions | found | missed | spurious clusters | voxel precision |
+|---|---|---|---|---|---|---|---|---|
+| 024 | 358 | 349 | **0.775** | 6 | 6 | 0 | 0 | 79% |
+| 016 | 369 | 307 | 0.681 | 6 | 5 | 1 | 2 | 75% |
+| 020 | 55 | 37 | 0.609 | 1 | 1 | 0 | 0 | 76% |
+| 021 | 1066 | 1125 | 0.433 | 4 | 3 | 1 | 3 | 42% |
+| 018 | 242 | 233 | 0.379 | 2 | 1 | 1 | 8 | 39% |
+| 013 | 20 | 21 | **0.000** | 1 | 0 | 1 | 1 | 0% |
+| 019 | **0** | **311** | 0.000 | 0 | 0 | 0 | 2 | 0% |
+| 015 | 0 | 0 | n/a | 0 | 0 | 0 | 0 | n/a |
+
+Read the two ends of that table together, because they are the honest summary
+of this model:
+
+- **024 and 020 are what it looks like working**: every lesion found, nothing
+  invented — including 020's single 55-voxel lesion, which is small.
+- **013 and 019 are the two failure modes.** 013 misses a 20-voxel lesion
+  outright, and the 21 voxels it does predict sit somewhere else entirely, so
+  the matching counts are a coincidence rather than a near miss. 019 is worse
+  and more instructive: the ground truth contains **no new lesions at all**,
+  and the model draws 311 voxels across two clusters on a clean scan.
+- **018 carries the false-positive burden**: 8 spurious clusters against 1
+  correctly found lesion.
+
+Half of what this model flags is not a lesion (lesion-level precision 0.500).
+That is the number to quote when someone asks what is wrong with it, and it is
+why the tool is positioned as a reader aid rather than anything that stands
+alone.
+
+Predicted volume can also look accurate while being wrong: on case 021 the
+predicted 1.125 mL matched ground truth (1.066 mL) within 6%, yet only 42% of
 predicted voxels were on lesion — the false positives and false negatives
 happened to cancel. Volume is a size cue, not a measurement.
 

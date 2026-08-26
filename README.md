@@ -52,9 +52,15 @@ with it.** Three caveats matter:
 Known routes to close the gap: self-supervised pre-training and synthetic
 lesion augmentation (what the current SOTA method adds over this architecture).
 
-Per-case behaviour is uneven — best case Dice 0.78, worst 0.00 on a 20-voxel
-lesion. Total predicted volume can look accurate while being wrong: on one case
-predicted volume matched ground truth within 6%, but only 44% of the predicted
+Per-case behaviour is uneven — best case Dice 0.78 (all 6 lesions found, no
+false positives), worst 0.00. Two failures matter more than the mean: one case
+misses a 20-voxel lesion entirely, and on one of the two lesion-free scans the
+model invents 311 voxels across 2 clusters. Lesion-level precision is **0.500**
+— half of what it flags is not a lesion. Full per-case table in
+[`docs/MODEL.md`](docs/MODEL.md#per-case).
+
+Total predicted volume can look accurate while being wrong: on one case
+predicted volume matched ground truth within 6%, but only 42% of the predicted
 voxels were actually on lesion (false positives and false negatives cancelled).
 **Do not read the volume figure as a reliable volumetric estimate.**
 
