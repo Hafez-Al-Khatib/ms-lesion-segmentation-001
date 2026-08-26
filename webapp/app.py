@@ -146,6 +146,15 @@ def _init_vertex():
     region = os.environ.get("GCP_REGION", "us-central1")
     aiplatform.init(project=project, location=region)
 
+    # Warm the heavy imports now instead of inside the first request. This
+    # mode still needs MONAI to reproduce the endpoint's RAS/1mm resample for
+    # the display backdrop, and that import chain takes tens of seconds - on
+    # Cloud Run it would otherwise land entirely on whoever loads the page
+    # first. Importing here also fails fast at startup if the image is missing
+    # them, rather than 502-ing on a real request.
+    from src.infer import preprocess  # noqa: F401
+    from src.render import render_result_images  # noqa: F401
+
     _state.update(
         vertex_endpoint=aiplatform.Endpoint(os.environ["VERTEX_ENDPOINT_ID"]),
         gcs=storage.Client(project=project),
