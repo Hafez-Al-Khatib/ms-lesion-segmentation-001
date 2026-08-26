@@ -1,0 +1,30 @@
+# Cloud Run image for the review UI in gateway mode: it serves the page and
+# calls a deployed Vertex endpoint for inference. No model is loaded here.
+#
+# Build (from the project root, not from inside webapp/):
+#   gcloud builds submit --config webapp/cloudbuild.yaml \
+#       --substitutions=_IMAGE=us-central1-docker.pkg.dev/$PROJECT/ms-lesion-repo/ms-lesion-ui
+FROM python:3.12-slim
+
+WORKDIR /app
+
+# CPU-only torch, installed before the rest so the CUDA build from PyPI never
+# gets pulled in. This container never runs the network - it needs MONAI's
+# transform stack only to reproduce the same RAS/1mm resample the endpoint
+# did, so the FLAIR backdrop lines up with the returned mask. The CUDA wheels
+# would add gigabytes to serve zero purpose.
+RUN pip install --no-cache-dir "torch==2.5.1" \
+    --index-url https://download.pytorch.org/whl/cpu
+
+COPY requirements.txt requirements-deploy.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-deploy.txt
+
+COPY src/ ./src/
+COPY configs/ ./configs/
+COPY webapp/ ./webapp/
+
+ENV MS_WEBAPP_BACKEND=vertex
+ENV PYTHONUNBUFFERED=1
+
+# Cloud Run injects PORT; 8080 keeps `docker run -p 8080:8080` working locally.
+CMD exec uvicorn webapp.app:app --host 0.0.0.0 --port ${PORT:-8080}

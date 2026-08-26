@@ -355,24 +355,58 @@ CORS headers, so a browser cannot call it directly. Something server-side has
 to hold the credentials; this gateway is that thing. Static hosting for the
 page alone is not an option.
 
-### Giving it a shareable URL
+### Giving it a shareable URL (Cloud Run)
 
-Running it locally is enough for a demo you drive yourself. For a URL someone
-else can open, Cloud Run is the natural host - it scales to zero, so it costs
-nothing while idle (unlike the endpoint, which bills continuously):
+Running the gateway locally is enough for a demo you drive yourself. For a
+URL someone else can open, Cloud Run is the right host: it scales to zero, so
+it costs nothing while idle - unlike the endpoint, which bills continuously.
 
 ```bash
-gcloud run deploy ms-lesion-ui --source .     --region us-central1 --no-allow-unauthenticated     --set-env-vars MS_WEBAPP_BACKEND=vertex,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET,VERTEX_ENDPOINT_ID=1234567890
+UI_IMAGE=us-central1-docker.pkg.dev/$PROJECT/ms-lesion-repo/ms-lesion-ui
+
+gcloud builds submit --config webapp/cloudbuild.yaml \
+    --substitutions=_IMAGE=$UI_IMAGE
+
+gcloud run deploy ms-lesion-ui \
+    --image $UI_IMAGE --region us-central1 \
+    --memory 4Gi --cpu 2 --timeout 900 \
+    --allow-unauthenticated \
+    --set-env-vars MS_WEBAPP_BACKEND=vertex,GCP_PROJECT=$PROJECT,GCP_REGION=us-central1,GCS_BUCKET=$BUCKET,VERTEX_ENDPOINT_ID=ENDPOINT_ID,MS_WEBAPP_USER=clinician,MS_WEBAPP_PASSWORD=pick-a-real-password
 ```
 
-The service account needs `roles/aiplatform.user` on the project and
-read/write on the bucket.
+`--memory 4Gi --timeout 900` are both needed, not padding: the gateway loads
+and resamples a full-resolution volume to draw the backdrop, and a request
+with MC-dropout runs eleven passes on the endpoint - well past Cloud Run's
+300s default.
 
-**Keep `--no-allow-unauthenticated`.** This page accepts brain MRI uploads and
-displays predictions; a public URL means anyone can push patient data through
-your endpoint and run up GPU time. Grant access per user with
-`gcloud run services add-iam-policy-binding ms-lesion-ui --member=user:... --role=roles/run.invoker`,
-or reach it over `gcloud run services proxy ms-lesion-ui`.
+The Cloud Run service account needs `roles/aiplatform.user` on the project
+and read/write on the bucket:
+
+```bash
+SA=$(gcloud run services describe ms-lesion-ui --region us-central1 \
+     --format='value(spec.template.spec.serviceAccountName)')
+gcloud projects add-iam-policy-binding $PROJECT \
+    --member=serviceAccount:$SA --role=roles/aiplatform.user
+gsutil iam ch serviceAccount:$SA:objectAdmin gs://$BUCKET
+```
+
+#### About that password
+
+`MS_WEBAPP_PASSWORD` puts HTTP Basic auth in front of every route. It is set
+here because `--allow-unauthenticated` is what makes the URL clickable, and
+an open URL to this page means anyone who finds it can upload scans and spend
+your GPU budget.
+
+Basic auth over HTTPS is a **demo-grade** control: one shared credential, no
+audit trail, visible in the service's env vars to anyone with project access.
+It is appropriate for showing the tool to colleagues. It is not appropriate
+for real patient data - for that, drop `--allow-unauthenticated` and use
+Cloud Run IAM (`--member=user:someone@example.com --role=roles/run.invoker`)
+or put IAP in front, and move the password into Secret Manager
+(`--set-secrets MS_WEBAPP_PASSWORD=ms-lesion-ui-password:latest`).
+
+Leaving `MS_WEBAPP_PASSWORD` unset disables the gate entirely, which is the
+right default for localhost and the wrong one for anything public.
 
 ## 10. Tear down when you're done (stop the GPU billing)
 
@@ -400,6 +434,7 @@ Undeploy model, then delete the endpoint.
 | `no output_uri_prefix in the request and OUTPUT_GCS_PREFIX not set` | Pass `output_uri_prefix` per instance, or set `--output-gcs-prefix` at deploy time |
 | Prediction fails with a GCS 403 | The endpoint's service account needs read/write on the bucket |
 | `model_epoch` is not 439 | The bucket holds an older `best.pt` - re-run step 5 |
+| `misconfigured, "traffic_split" not set` | That endpoint exists but has no model deployed to it. A re-run of `deploy_endpoint.py` creates a *new* endpoint each time unless you pass `--endpoint-id`, so it is easy to end up with several empty ones - `gcloud ai endpoints list` then `describe` each to find the one with a `deployedModels` entry |
 
 ## Request / response reference
 

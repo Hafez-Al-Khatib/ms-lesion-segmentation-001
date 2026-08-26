@@ -32,12 +32,14 @@ hold the credentials, and this is it.
 """
 import json
 import os
+import secrets
 import shutil
 import tempfile
 import uuid
 
-from fastapi import FastAPI, UploadFile, Form, File
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 
 APP_DIR = os.path.dirname(__file__)
@@ -46,7 +48,32 @@ PROJECT_ROOT = os.path.dirname(APP_DIR)
 # "local" runs the model here; "vertex" calls a deployed endpoint.
 BACKEND = os.environ.get("MS_WEBAPP_BACKEND", "local").lower()
 
-app = FastAPI(title="MS Lesion Analysis")
+# Optional HTTP Basic gate. Unset (the default) means no authentication,
+# which is correct for localhost. Set MS_WEBAPP_PASSWORD whenever the UI is
+# reachable from anywhere else: this page accepts brain MRI uploads and drives
+# a GPU that bills by the second, so an open URL is both a data-exposure and a
+# spend problem. Basic auth over HTTPS is a demo-grade control - for anything
+# carrying real patient data, put a proper identity layer (IAP, or Cloud Run
+# IAM with per-user invoker bindings) in front instead.
+UI_USER = os.environ.get("MS_WEBAPP_USER", "clinician")
+UI_PASSWORD = os.environ.get("MS_WEBAPP_PASSWORD")
+_basic = HTTPBasic(auto_error=False)
+
+
+def require_auth(creds: HTTPBasicCredentials = Depends(_basic)):
+    if not UI_PASSWORD:
+        return
+    # compare_digest on bytes, and both fields always compared, so a wrong
+    # username doesn't return faster than a wrong password.
+    ok = creds is not None and (
+        secrets.compare_digest(creds.username.encode(), UI_USER.encode())
+        & secrets.compare_digest(creds.password.encode(), UI_PASSWORD.encode()))
+    if not ok:
+        raise HTTPException(status_code=401, detail="authentication required",
+                             headers={"WWW-Authenticate": "Basic"})
+
+
+app = FastAPI(title="MS Lesion Analysis", dependencies=[Depends(require_auth)])
 app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
 
 _state = {}

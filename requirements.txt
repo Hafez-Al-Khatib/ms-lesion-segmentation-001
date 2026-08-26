@@ -1,8 +1,24 @@
+# Training, inference, and running the review tool locally.
 monai>=1.4.0
 torch>=2.1
 nibabel>=5.0
 pyyaml>=6.0
 matplotlib>=3.7
 scikit-image>=0.21
+scipy>=1.10
+pillow>=10.0
 tqdm
-google-cloud-aiplatform>=1.50; extra == "vertex"
+
+# webapp/ (FastAPI). python-multipart is not optional here - without it the
+# upload form fields fail at import time.
+fastapi>=0.110
+uvicorn[standard]>=0.27
+python-multipart>=0.0.9
+
+# Deploying to, or calling, Vertex AI: see requirements-deploy.txt.
+# That used to be a line here reading:
+#     google-cloud-aiplatform>=1.50; extra == "vertex"
+# `extra` is only defined when resolving a package's own optional
+# dependencies, never in a plain requirements file, so the marker evaluated
+# false every time and pip silently skipped it - the deploy scripts looked
+# like they had no dependencies at all.

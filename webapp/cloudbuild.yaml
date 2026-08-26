@@ -1,0 +1,17 @@
+# Cloud Build config for the review UI image (Cloud Run).
+#
+# Same reason vertex/cloudbuild.yaml exists: `gcloud builds submit --tag` needs
+# the Dockerfile at the source root and has no -f flag. Build context is the
+# project root so the COPY paths (src/, configs/, webapp/) resolve.
+#
+#   gcloud builds submit --config webapp/cloudbuild.yaml \
+#       --substitutions=_IMAGE=us-central1-docker.pkg.dev/PROJECT/ms-lesion-repo/ms-lesion-ui
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "webapp/Dockerfile.ui", "-t", "${_IMAGE}", "."]
+
+images:
+  - "${_IMAGE}"
+
+# Installing torch plus the MONAI stack runs past the 10-minute default.
+timeout: 1800s

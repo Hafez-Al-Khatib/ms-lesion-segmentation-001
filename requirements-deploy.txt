@@ -1,0 +1,8 @@
+# Deploying to Vertex AI (vertex/deploy_endpoint.py, vertex/test_endpoint.py)
+# and calling a deployed endpoint from the review tool
+# (MS_WEBAPP_BACKEND=vertex).
+#
+# Kept separate from requirements.txt so training and local inference don't
+# drag in the Google Cloud SDKs.
+google-cloud-aiplatform>=1.50
+google-cloud-storage>=2.14
